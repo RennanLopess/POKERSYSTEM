@@ -1,0 +1,2019 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  StackHouse — Modelo de dados
+//
+//  Convencoes deste schema:
+//   • Identificadores: `cuid()` (ordenavel, curto, seguro para expor em URL).
+//   • Dinheiro: SEMPRE `Decimal @db.Decimal(14, 2)`. Nunca Float.
+//   • Fichas: `Int` (contagem, nao valor monetario).
+//   • Datas: `DateTime` (timestamptz). A API trabalha em UTC; o fuso do clube e
+//     aplicado somente na apresentacao.
+//   • Cadastros usam soft delete (`deletedAt`); financeiro usa estorno, nunca delete.
+//   • `clubId` esta presente em todas as entidades de negocio mesmo o sistema sendo
+//     de clube unico — e o que permite evoluir para multiplas unidades sem reescrever.
+//   • Nomes de tabela/coluna seguem o padrao do Prisma (PascalCase/camelCase),
+//     sem `@map`, para manter uma unica convencao entre codigo e banco.
+// ═══════════════════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  NUCLEO — Clube, configuracoes e auditoria
+// ═══════════════════════════════════════════════════════════════════════════
+
+model Club {
+  id        String  @id @default(cuid())
+  name      String
+  legalName String?
+  taxId     String? // CNPJ
+  email     String?
+  phone     String?
+  logoUrl   String?
+
+  addressStreet     String?
+  addressNumber     String?
+  addressComplement String?
+  addressDistrict   String?
+  addressCity       String?
+  addressState      String?
+  addressZipCode    String?
+
+  currency String @default("BRL")
+  timezone String @default("America/Sao_Paulo")
+  locale   String @default("pt-BR")
+
+  /// Campos obrigatorios no cadastro de jogador, definidos pelo clube.
+  /// Ex.: ["cpf", "birthDate", "phone"]
+  requiredPlayerFields Json @default("[]")
+
+  /// Parametros gerais (regras padrao de torneio, limites, textos publicos).
+  settings Json @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users             User[]
+  permissionGroups  PermissionGroup[]
+  players           Player[]
+  playerGroups      PlayerGroup[]
+  ledgerEntries     PlayerLedgerEntry[]
+  cashRegisters     CashRegister[]
+  paymentMethods    PaymentMethod[]
+  costCenters       CostCenter[]
+  transactions      FinancialTransaction[]
+  recurringEntries  RecurringEntry[]
+  paymentIntents    PaymentIntent[]
+  blindStructures   BlindStructure[]
+  payoutStructures  PayoutStructure[]
+  tournaments       Tournament[]
+  cashGameSessions  CashGameSession[]
+  barCategories     BarCategory[]
+  barProducts       BarProduct[]
+  orders            Order[]
+  rankingRules      RankingRule[]
+  rankingSeasons    RankingSeason[]
+  tickets           SatelliteTicket[]
+  jackpots          Jackpot[]
+  auditLogs         AuditLog[]
+  settingsEntries   AppSetting[]
+
+  @@index([taxId])
+}
+
+model AppSetting {
+  id     String @id @default(cuid())
+  clubId String
+  key    String
+  value  Json
+
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  club Club @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, key])
+}
+
+/// Trilha de auditoria. Append-only: nunca sofre update nem delete.
+model AuditLog {
+  id     String  @id @default(cuid())
+  clubId String
+  userId String?
+
+  /// Ex.: `auth.login`, `financeiro.lancamento.estornar`, `torneio.editar`.
+  action String
+  /// Nome do modelo afetado, quando aplicavel. Ex.: `Tournament`.
+  entity   String?
+  entityId String?
+
+  /// Estado anterior e posterior, para reconstruir a mudanca.
+  before Json?
+  after  Json?
+
+  /// Contexto complementar (motivo, valores, id da requisicao).
+  metadata Json?
+
+  ipAddress String?
+  userAgent String?
+  requestId String?
+
+  createdAt DateTime @default(now())
+
+  club Club  @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([clubId, createdAt])
+  @@index([userId, createdAt])
+  @@index([entity, entityId])
+  @@index([action, createdAt])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  AUTENTICACAO, USUARIOS E PERMISSOES
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DISABLED
+}
+
+/// Funcao operacional do funcionario. Define o app/atalhos padrao;
+/// o acesso real e sempre decidido pelas permissoes dos grupos.
+enum StaffRole {
+  ADMIN
+  MANAGER
+  CASHIER
+  TOURNAMENT_DIRECTOR
+  FLOOR
+  DEALER
+  BAR_ATTENDANT
+}
+
+enum PermissionEffect {
+  ALLOW
+  DENY
+}
+
+model User {
+  id     String @id @default(cuid())
+  clubId String
+
+  name     String
+  email    String
+  username String
+  phone    String?
+  avatarUrl String?
+
+  passwordHash        String
+  mustChangePassword  Boolean @default(false)
+  passwordChangedAt   DateTime?
+
+  staffRole StaffRole  @default(CASHIER)
+  status    UserStatus @default(ACTIVE)
+
+  /// Ignora completamente o RBAC. Reservado para a conta de fundacao do clube.
+  isSuperAdmin Boolean @default(false)
+
+  /// Segredo TOTP cifrado em repouso (AES-256-GCM).
+  twoFactorSecret      String?
+  twoFactorEnabled     Boolean   @default(false)
+  twoFactorConfirmedAt DateTime?
+  /// Hashes dos codigos de recuperacao ainda nao utilizados.
+  twoFactorRecoveryCodes String[] @default([])
+
+  /// Incrementado a cada mudanca de permissao. Invalida tokens ja emitidos.
+  permissionsVersion Int @default(1)
+
+  lastLoginAt         DateTime?
+  lastLoginIp         String?
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  club   Club   @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  groups        UserPermissionGroup[]
+  overrides     UserPermissionOverride[]
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+
+  approvedPlayers                Player[]               @relation("PlayerApprovedBy")
+  playerAlertsCreated            PlayerAlert[]          @relation("PlayerAlertCreatedBy")
+  playerAlertsResolved           PlayerAlert[]          @relation("PlayerAlertResolvedBy")
+  ledgerEntriesCreated           PlayerLedgerEntry[]    @relation("LedgerEntryCreatedBy")
+  cashRegisterSessionsOpened     CashRegisterSession[]  @relation("CashSessionOpenedBy")
+  cashRegisterSessionsClosed     CashRegisterSession[]  @relation("CashSessionClosedBy")
+  transactionsCreated            FinancialTransaction[] @relation("TransactionCreatedBy")
+  transactionsCancelled          FinancialTransaction[] @relation("TransactionCancelledBy")
+  tournamentEntriesRegistered    TournamentEntry[]      @relation("EntryRegisteredBy")
+  tournamentPurchasesCreated     TournamentPurchase[]   @relation("PurchaseCreatedBy")
+  eliminationsCreated            Elimination[]          @relation("EliminationCreatedBy")
+  chipCountsRegistered           ChipCountEntry[]       @relation("ChipCountRegisteredBy")
+  cashGameSessionsOpened         CashGameSession[]      @relation("CashGameSessionOpenedBy")
+  cashGameSessionsClosed         CashGameSession[]      @relation("CashGameSessionClosedBy")
+  chipTransactionsCreated        ChipTransaction[]      @relation("ChipTransactionCreatedBy")
+  stockMovementsCreated          StockMovement[]        @relation("StockMovementCreatedBy")
+  ordersOpened                   Order[]                @relation("OrderOpenedBy")
+  ordersClosed                   Order[]                @relation("OrderClosedBy")
+  orderItemsCreated              OrderItem[]            @relation("OrderItemCreatedBy")
+  ticketsIssued                  SatelliteTicket[]      @relation("TicketIssuedBy")
+  ticketTransfers                TicketTransferLog[]    @relation("TicketTransferBy")
+  jackpotPayoutsApproved         JackpotPayout[]        @relation("JackpotPayoutApprovedBy")
+
+  @@unique([clubId, email])
+  @@unique([clubId, username])
+  @@index([clubId, status])
+  @@index([clubId, staffRole])
+}
+
+/// Catalogo global de permissoes. Populado pelo seed a partir de
+/// `@stackhouse/shared-types` — nunca editado manualmente pela aplicacao.
+model Permission {
+  id          String  @id @default(cuid())
+  code        String  @unique
+  module      String
+  action      String
+  label       String
+  description String
+  /// Exige 2FA ativo no usuario para ser exercida.
+  sensitive   Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  groups    PermissionGroupPermission[]
+  overrides UserPermissionOverride[]
+
+  @@index([module])
+}
+
+/// Grupo de permissoes (o "perfil de acesso" do funcionario).
+model PermissionGroup {
+  id          String  @id @default(cuid())
+  clubId      String
+  name        String
+  slug        String
+  description String  @default("")
+  /// Grupos de sistema nao podem ser excluidos, apenas ajustados.
+  isSystem    Boolean @default(false)
+  /// Membros deste grupo sao obrigados a usar 2FA.
+  requiresTwoFactor Boolean @default(false)
+  /// Funcao operacional sugerida ao adicionar um funcionario ao grupo.
+  defaultStaffRole  StaffRole @default(CASHIER)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club        Club                        @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  permissions PermissionGroupPermission[]
+  members     UserPermissionGroup[]
+
+  @@unique([clubId, slug])
+  @@index([clubId])
+}
+
+model PermissionGroupPermission {
+  groupId      String
+  permissionId String
+
+  group      PermissionGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  permission Permission      @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, permissionId])
+  @@index([permissionId])
+}
+
+model UserPermissionGroup {
+  userId    String
+  groupId   String
+  createdAt DateTime @default(now())
+
+  user  User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  group PermissionGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@id([userId, groupId])
+  @@index([groupId])
+}
+
+/// Ajuste individual sobre o que os grupos concedem. DENY sempre vence.
+model UserPermissionOverride {
+  id           String           @id @default(cuid())
+  userId       String
+  permissionId String
+  effect       PermissionEffect
+  reason       String?
+
+  createdAt DateTime @default(now())
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, permissionId])
+  @@index([userId])
+}
+
+/// Refresh token rotativo. Guardamos apenas o hash; o valor original so existe
+/// no cliente. Reuso de um token ja rotacionado revoga a familia inteira.
+model RefreshToken {
+  id        String  @id @default(cuid())
+  userId    String
+  tokenHash String  @unique
+
+  /// Id do token que substituiu este na rotacao.
+  replacedById String?
+
+  expiresAt DateTime
+  revokedAt DateTime?
+  revokedReason String?
+
+  ipAddress String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  JOGADORES (CRM)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum PlayerStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  BLOCKED
+  INACTIVE
+  ANONYMIZED
+}
+
+enum RegistrationSource {
+  STAFF
+  STACKID
+  IMPORT
+}
+
+enum AlertSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+model Player {
+  id     String @id @default(cuid())
+  clubId String
+
+  /// Numero de membro exibido no clube (sequencial, legivel).
+  code     Int
+  fullName String
+  nickname String?
+
+  /// CPF cifrado (AES-256-GCM). Nunca legivel direto no banco.
+  cpfEncrypted String?
+  /// HMAC-SHA256 do CPF: permite busca exata e unicidade sem decifrar.
+  cpfBlindIndex String?
+
+  birthDate      DateTime?
+  email          String?
+  phone          String?
+  photoUrl       String?
+  documentType   String?
+  documentNumber String?
+
+  addressStreet     String?
+  addressNumber     String?
+  addressComplement String?
+  addressDistrict   String?
+  addressCity       String?
+  addressState      String?
+  addressZipCode    String?
+
+  status             PlayerStatus       @default(ACTIVE)
+  registrationSource RegistrationSource @default(STAFF)
+
+  /// Saldo materializado. Sempre gravado na MESMA transacao do lancamento
+  /// em `PlayerLedgerEntry` — as duas coisas nunca divergem.
+  balance Decimal @default(0) @db.Decimal(14, 2)
+  /// Quanto o jogador pode ficar devendo (consumo/fichas a prazo).
+  creditLimit Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Observacao fixa exibida em destaque no atendimento.
+  alertNote String?
+
+  // LGPD
+  consentAcceptedAt   DateTime?
+  consentVersion      String?
+  marketingOptIn      Boolean   @default(false)
+  anonymizedAt        DateTime?
+
+  /// Credencial do app StackID (opcional: nem todo jogador usa o app).
+  appPasswordHash String?
+  appLastLoginAt  DateTime?
+
+  approvedByUserId String?
+  approvedAt       DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  club       Club  @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  approvedBy User? @relation("PlayerApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+
+  groups              PlayerGroupMember[]
+  alerts              PlayerAlert[]
+  ledgerEntries       PlayerLedgerEntry[]
+  transactions        FinancialTransaction[]
+  paymentIntents      PaymentIntent[]
+  tournamentEntries   TournamentEntry[]
+  cashGameSessions    CashGamePlayerSession[]
+  waitlistEntries     CashGameWaitlistEntry[]
+  orders              Order[]
+  rankingEntries      RankingEntry[]
+  tickets             SatelliteTicket[]
+  ticketsTransferredFrom TicketTransferLog[] @relation("TicketTransferFrom")
+  ticketsTransferredTo   TicketTransferLog[] @relation("TicketTransferTo")
+  jackpotPayouts      JackpotPayout[]
+
+  @@unique([clubId, code])
+  @@unique([clubId, cpfBlindIndex])
+  @@index([clubId, status])
+  @@index([clubId, fullName])
+  @@index([clubId, birthDate])
+  @@index([cpfBlindIndex])
+}
+
+model PlayerGroup {
+  id          String  @id @default(cuid())
+  clubId      String
+  name        String
+  slug        String
+  description String  @default("")
+  /// Cor em hexadecimal para o selo exibido no painel.
+  color       String  @default("#C9A227")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club    Club                @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  members PlayerGroupMember[]
+
+  @@unique([clubId, slug])
+}
+
+model PlayerGroupMember {
+  playerId  String
+  groupId   String
+  createdAt DateTime @default(now())
+
+  player Player      @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  group  PlayerGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@id([playerId, groupId])
+  @@index([groupId])
+}
+
+model PlayerAlert {
+  id       String        @id @default(cuid())
+  playerId String
+  severity AlertSeverity @default(INFO)
+  message  String
+
+  createdByUserId  String?
+  resolvedByUserId String?
+  resolvedAt       DateTime?
+
+  createdAt DateTime @default(now())
+
+  player     Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  createdBy  User?  @relation("PlayerAlertCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  resolvedBy User?  @relation("PlayerAlertResolvedBy", fields: [resolvedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([playerId, resolvedAt])
+}
+
+enum LedgerEntryType {
+  DEPOSIT
+  WITHDRAWAL
+  TOURNAMENT_BUYIN
+  TOURNAMENT_PRIZE
+  TOURNAMENT_REFUND
+  CASH_GAME_BUYIN
+  CASH_GAME_CASHOUT
+  BAR_CONSUMPTION
+  TICKET_ISSUE
+  TICKET_USE
+  JACKPOT_PRIZE
+  RANKING_PRIZE
+  MANUAL_ADJUSTMENT
+  REVERSAL
+}
+
+enum LedgerDirection {
+  CREDIT
+  DEBIT
+}
+
+/// Razao unica do jogador. Append-only: correcoes entram como novo lancamento
+/// do tipo REVERSAL. E a unica fonte de verdade do extrato, alimentada por
+/// torneio, cash game e bar.
+model PlayerLedgerEntry {
+  id       String @id @default(cuid())
+  clubId   String
+  playerId String
+
+  type      LedgerEntryType
+  direction LedgerDirection
+  amount    Decimal         @db.Decimal(14, 2)
+  /// Saldo do jogador imediatamente apos este lancamento.
+  balanceAfter Decimal      @db.Decimal(14, 2)
+
+  description String
+
+  /// Origem do lancamento (`Tournament`, `Order`, `CashGamePlayerSession`, ...).
+  referenceType String?
+  referenceId   String?
+
+  financialTransactionId String?
+  createdByUserId        String?
+
+  createdAt DateTime @default(now())
+
+  club        Club                  @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  player      Player                @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  transaction FinancialTransaction? @relation(fields: [financialTransactionId], references: [id], onDelete: SetNull)
+  createdBy   User?                 @relation("LedgerEntryCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([playerId, createdAt])
+  @@index([clubId, createdAt])
+  @@index([referenceType, referenceId])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  FINANCEIRO
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum CashRegisterType {
+  TOURNAMENT
+  CASH_GAME
+  BAR
+  GENERAL
+  MOBILE
+}
+
+enum CashRegisterSessionStatus {
+  OPEN
+  CLOSED
+}
+
+enum PaymentMethodKind {
+  CASH
+  DEBIT_CARD
+  CREDIT_CARD
+  PIX
+  BANK_TRANSFER
+  INTERNAL_CREDIT
+  TICKET
+  COURTESY
+}
+
+enum CostCenterKind {
+  TOURNAMENT
+  CASH_GAME
+  BAR
+  ADMIN
+  MARKETING
+  OTHER
+}
+
+enum TransactionDirection {
+  IN
+  OUT
+}
+
+enum TransactionStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  REVERSED
+}
+
+enum TransactionCategory {
+  TOURNAMENT_ENTRY
+  TOURNAMENT_PRIZE
+  CASH_GAME_BUYIN
+  CASH_GAME_CASHOUT
+  BAR_SALE
+  PLAYER_DEPOSIT
+  PLAYER_WITHDRAWAL
+  RAKE
+  JACKPOT
+  CASH_IN
+  CASH_OUT
+  EXPENSE
+  REVENUE
+  OTHER
+}
+
+enum RecurrenceFrequency {
+  DAILY
+  WEEKLY
+  MONTHLY
+  YEARLY
+}
+
+enum PaymentIntentStatus {
+  PENDING
+  PAID
+  EXPIRED
+  CANCELLED
+  FAILED
+}
+
+model CashRegister {
+  id       String           @id @default(cuid())
+  clubId   String
+  name     String
+  type     CashRegisterType @default(GENERAL)
+  isActive Boolean          @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club     Club                  @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  sessions CashRegisterSession[]
+
+  @@unique([clubId, name])
+  @@index([clubId, isActive])
+}
+
+/// Turno de um caixa: abertura, movimentacao e fechamento com conferencia.
+model CashRegisterSession {
+  id             String                    @id @default(cuid())
+  cashRegisterId String
+  status         CashRegisterSessionStatus @default(OPEN)
+
+  openedByUserId String
+  openedAt       DateTime @default(now())
+  openingAmount  Decimal  @db.Decimal(14, 2)
+
+  closedByUserId String?
+  closedAt       DateTime?
+  /// Somatorio calculado pelo sistema no momento do fechamento.
+  expectedAmount Decimal?  @db.Decimal(14, 2)
+  /// Valor efetivamente contado pelo operador.
+  countedAmount  Decimal?  @db.Decimal(14, 2)
+  /// countedAmount - expectedAmount (negativo = falta).
+  difference     Decimal?  @db.Decimal(14, 2)
+
+  notes String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  cashRegister CashRegister @relation(fields: [cashRegisterId], references: [id], onDelete: Cascade)
+  openedBy     User         @relation("CashSessionOpenedBy", fields: [openedByUserId], references: [id])
+  closedBy     User?        @relation("CashSessionClosedBy", fields: [closedByUserId], references: [id], onDelete: SetNull)
+
+  transactions     FinancialTransaction[]
+  cashGameSessions CashGameSession[]
+  orders           Order[]
+
+  @@index([cashRegisterId, status])
+  @@index([openedAt])
+}
+
+model PaymentMethod {
+  id     String            @id @default(cuid())
+  clubId String
+  name   String
+  slug   String
+  kind   PaymentMethodKind
+
+  /// Taxa cobrada pela operadora, descontada do valor liquido.
+  feePercent Decimal @default(0) @db.Decimal(5, 2)
+  /// Se falso, o valor nao entra no caixa fisico (ex.: credito interno).
+  affectsCashDrawer Boolean @default(true)
+  /// Exige processamento por um `PaymentProvider` (ex.: Pix com QR Code).
+  requiresProvider  Boolean @default(false)
+
+  isActive Boolean @default(true)
+  order    Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club           Club                   @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  transactions   FinancialTransaction[]
+  chipTransactions ChipTransaction[]
+  purchases      TournamentPurchase[]
+  orderPayments  OrderPayment[]
+  recurringEntries RecurringEntry[]
+
+  @@unique([clubId, slug])
+  @@index([clubId, isActive])
+}
+
+model CostCenter {
+  id       String         @id @default(cuid())
+  clubId   String
+  name     String
+  code     String
+  kind     CostCenterKind @default(OTHER)
+  parentId String?
+  isActive Boolean        @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club     Club         @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  parent   CostCenter?  @relation("CostCenterHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children CostCenter[] @relation("CostCenterHierarchy")
+
+  transactions     FinancialTransaction[]
+  recurringEntries RecurringEntry[]
+  tournaments      Tournament[]
+
+  @@unique([clubId, code])
+  @@index([clubId, kind])
+}
+
+/// Lancamento financeiro. Nunca e apagado: cancelamento/estorno gera
+/// `status = REVERSED` e um lancamento espelho de sinal contrario.
+model FinancialTransaction {
+  id     String @id @default(cuid())
+  clubId String
+
+  cashRegisterSessionId String?
+  paymentMethodId       String
+  costCenterId          String?
+  playerId              String?
+
+  direction TransactionDirection
+  category  TransactionCategory
+  status    TransactionStatus    @default(CONFIRMED)
+
+  amount Decimal @db.Decimal(14, 2)
+  /// amount menos a taxa da forma de pagamento.
+  netAmount Decimal @db.Decimal(14, 2)
+  feeAmount Decimal @default(0) @db.Decimal(14, 2)
+
+  description String
+
+  referenceType String?
+  referenceId   String?
+
+  /// Preenchido quando o pagamento passou por um `PaymentProvider`.
+  paymentIntentId String?
+
+  createdByUserId String
+  occurredAt      DateTime @default(now())
+
+  cancelledByUserId String?
+  cancelledAt       DateTime?
+  cancelReason      String?
+  /// Lancamento espelho gerado pelo estorno.
+  reversalOfId      String?  @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club                Club                 @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  cashRegisterSession CashRegisterSession? @relation(fields: [cashRegisterSessionId], references: [id], onDelete: SetNull)
+  paymentMethod       PaymentMethod        @relation(fields: [paymentMethodId], references: [id])
+  costCenter          CostCenter?          @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  player              Player?              @relation(fields: [playerId], references: [id], onDelete: SetNull)
+  paymentIntent       PaymentIntent?       @relation(fields: [paymentIntentId], references: [id], onDelete: SetNull)
+  createdBy           User                 @relation("TransactionCreatedBy", fields: [createdByUserId], references: [id])
+  cancelledBy         User?                @relation("TransactionCancelledBy", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
+
+  reversalOf FinancialTransaction? @relation("TransactionReversal", fields: [reversalOfId], references: [id], onDelete: SetNull)
+  reversedBy FinancialTransaction? @relation("TransactionReversal")
+
+  ledgerEntries      PlayerLedgerEntry[]
+  tournamentPurchase TournamentPurchase?
+  chipTransaction    ChipTransaction?
+  orderPayment       OrderPayment?
+  jackpotPayout      JackpotPayout?
+
+  @@index([clubId, occurredAt])
+  @@index([clubId, category, occurredAt])
+  @@index([cashRegisterSessionId])
+  @@index([playerId, occurredAt])
+  @@index([referenceType, referenceId])
+}
+
+/// Lancamento programado (aluguel, salarios, assinaturas). Processado por job.
+model RecurringEntry {
+  id     String @id @default(cuid())
+  clubId String
+
+  description     String
+  amount          Decimal              @db.Decimal(14, 2)
+  direction       TransactionDirection
+  category        TransactionCategory  @default(EXPENSE)
+  costCenterId    String?
+  paymentMethodId String
+
+  frequency  RecurrenceFrequency
+  /// Dia do mes (1-31) para frequencia MONTHLY/YEARLY.
+  dayOfMonth Int?
+  /// Dia da semana (0=domingo) para frequencia WEEKLY.
+  dayOfWeek  Int?
+
+  startsAt  DateTime
+  endsAt    DateTime?
+  nextRunAt DateTime
+  lastRunAt DateTime?
+  isActive  Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club          Club          @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  costCenter    CostCenter?   @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  paymentMethod PaymentMethod @relation(fields: [paymentMethodId], references: [id])
+
+  @@index([clubId, isActive, nextRunAt])
+}
+
+/// Intencao de pagamento processada por um `PaymentProvider`
+/// (mock em desenvolvimento; gateway real quando houver credenciais).
+model PaymentIntent {
+  id     String @id @default(cuid())
+  clubId String
+
+  provider    String
+  /// Identificador do pagamento no provedor externo.
+  providerRef String?
+
+  amount Decimal             @db.Decimal(14, 2)
+  status PaymentIntentStatus @default(PENDING)
+
+  /// Payload copia-e-cola do Pix.
+  qrCodePayload String?
+  /// QR Code renderizado (data URL).
+  qrCodeImage   String?
+
+  playerId      String?
+  referenceType String?
+  referenceId   String?
+
+  expiresAt DateTime?
+  paidAt    DateTime?
+  /// Resposta bruta do provedor, para conferencia e suporte.
+  rawResponse Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club         Club                   @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  player       Player?                @relation(fields: [playerId], references: [id], onDelete: SetNull)
+  transactions FinancialTransaction[]
+
+  @@unique([provider, providerRef])
+  @@index([clubId, status])
+  @@index([referenceType, referenceId])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  TORNEIOS
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum TournamentType {
+  SINGLE
+  MULTI_DAY
+  SATELLITE
+  FREEROLL
+}
+
+enum TournamentStatus {
+  DRAFT
+  SCHEDULED
+  REGISTERING
+  RUNNING
+  PAUSED
+  FINAL_TABLE
+  FINISHED
+  CANCELLED
+}
+
+enum TournamentItemKind {
+  BUYIN
+  REBUY
+  REENTRY
+  ADDON
+  BOUNTY
+  STAFF_FEE
+}
+
+enum EntryStatus {
+  REGISTERED
+  ACTIVE
+  ELIMINATED
+  ADVANCED
+  CANCELLED
+}
+
+enum TableStatus {
+  OPEN
+  BROKEN
+  FINAL
+}
+
+model BlindStructure {
+  id          String  @id @default(cuid())
+  clubId      String
+  name        String
+  description String  @default("")
+  isActive    Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club        Club         @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  levels      BlindLevel[]
+  tournaments Tournament[]
+
+  @@unique([clubId, name])
+}
+
+model BlindLevel {
+  id          String @id @default(cuid())
+  structureId String
+
+  /// Posicao na estrutura, comecando em 1. Intervalos ocupam posicao propria.
+  order           Int
+  isBreak         Boolean @default(false)
+  durationMinutes Int
+
+  smallBlind Int @default(0)
+  bigBlind   Int @default(0)
+  ante       Int @default(0)
+  /// Ante pago pelo big blind (formato moderno).
+  bigBlindAnte Int @default(0)
+
+  label String?
+
+  structure  BlindStructure @relation(fields: [structureId], references: [id], onDelete: Cascade)
+  tournaments Tournament[]  @relation("TournamentCurrentLevel")
+
+  @@unique([structureId, order])
+  @@index([structureId])
+}
+
+model Tournament {
+  id     String @id @default(cuid())
+  clubId String
+
+  name        String
+  description String @default("")
+  coverUrl    String?
+
+  type   TournamentType   @default(SINGLE)
+  status TournamentStatus @default(DRAFT)
+
+  blindStructureId String
+  costCenterId     String?
+
+  scheduledStart DateTime
+  actualStart    DateTime?
+  endedAt        DateTime?
+
+  startingStack Int
+  maxPlayersPerTable Int @default(9)
+  /// Numero maximo de inscritos (null = sem limite).
+  maxEntries    Int?
+
+  /// Ultimo nivel em que ainda se aceita inscricao / rebuy / addon.
+  lateRegUntilLevel Int?
+  rebuyUntilLevel   Int?
+  addonAtLevel      Int?
+
+  /// Premiacao minima garantida pelo clube.
+  guaranteedPrize Decimal @default(0) @db.Decimal(14, 2)
+  /// Prize pool acumulado (recalculado a cada venda de item).
+  prizePool       Decimal @default(0) @db.Decimal(14, 2)
+  /// Total arrecadado em taxas administrativas.
+  totalRake       Decimal @default(0) @db.Decimal(14, 2)
+
+  payoutStructureId String?
+  /// Percentual do campo que recebe premio (ex.: 15 = 15% dos inscritos).
+  itmPercent        Decimal @default(15) @db.Decimal(5, 2)
+
+  jackpotId String?
+
+  // ── Estado do relogio ────────────────────────────────────────────────────
+  // O tempo corrente vive no Redis; estes campos sao o ponto de recuperacao
+  // caso o Redis seja reiniciado.
+  currentLevelId    String?
+  currentLevelIndex Int      @default(0)
+  levelStartedAt    DateTime?
+  /// Milissegundos restantes no nivel quando o relogio foi pausado.
+  clockRemainingMs  Int?
+  isClockRunning    Boolean  @default(false)
+
+  // ── Multi-dia ────────────────────────────────────────────────────────────
+  dayNumber          Int     @default(1)
+  parentTournamentId String?
+
+  // ── Satelite ─────────────────────────────────────────────────────────────
+  /// Torneio para o qual os tickets deste satelite dao acesso.
+  satelliteTargetId String?
+  /// Quantidade de vagas/tickets distribuidos pelo satelite.
+  ticketsAwarded    Int?
+
+  /// Visivel na grade publica do StackID.
+  isPublic Boolean @default(true)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  club            Club            @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  blindStructure  BlindStructure  @relation(fields: [blindStructureId], references: [id])
+  payoutStructure PayoutStructure? @relation(fields: [payoutStructureId], references: [id], onDelete: SetNull)
+  costCenter      CostCenter?     @relation(fields: [costCenterId], references: [id], onDelete: SetNull)
+  currentLevel    BlindLevel?     @relation("TournamentCurrentLevel", fields: [currentLevelId], references: [id], onDelete: SetNull)
+  jackpot         Jackpot?        @relation(fields: [jackpotId], references: [id], onDelete: SetNull)
+
+  parentTournament Tournament?  @relation("TournamentDays", fields: [parentTournamentId], references: [id], onDelete: SetNull)
+  days             Tournament[] @relation("TournamentDays")
+
+  satelliteTarget    Tournament?  @relation("SatelliteTarget", fields: [satelliteTargetId], references: [id], onDelete: SetNull)
+  satellites         Tournament[] @relation("SatelliteTarget")
+
+  items       TournamentItem[]
+  entries     TournamentEntry[]
+  tables      TournamentTable[]
+  eliminations Elimination[]
+  payouts     TournamentPayout[]
+  chipCounts  ChipCountEntry[]
+  rankingSeasons RankingSeasonTournament[]
+  ticketsOrigin  SatelliteTicket[] @relation("TicketOriginTournament")
+  ticketsTarget  SatelliteTicket[] @relation("TicketTargetTournament")
+  ticketsUsedIn  SatelliteTicket[] @relation("TicketUsedInTournament")
+
+  @@index([clubId, status, scheduledStart])
+  @@index([clubId, scheduledStart])
+  @@index([parentTournamentId])
+}
+
+/// Item vendavel do torneio (buy-in, rebuy, reentrada, addon...).
+model TournamentItem {
+  id           String             @id @default(cuid())
+  tournamentId String
+  kind         TournamentItemKind
+  name         String
+
+  /// Parte que vai para o prize pool.
+  price Decimal @db.Decimal(14, 2)
+  /// Taxa administrativa do clube (rake).
+  adminFee Decimal @default(0) @db.Decimal(14, 2)
+  /// Parcela destinada ao jackpot.
+  jackpotFee Decimal @default(0) @db.Decimal(14, 2)
+  /// Parcela destinada a gorjeta do staff.
+  staffFee Decimal @default(0) @db.Decimal(14, 2)
+
+  chips Int
+
+  /// Limite de compras deste item por jogador (null = ilimitado).
+  maxPerPlayer      Int?
+  /// Ultimo nivel em que o item pode ser vendido.
+  availableUntilLevel Int?
+  /// Nivel exato em que o item fica disponivel (usado pelo addon).
+  availableAtLevel  Int?
+
+  isActive Boolean @default(true)
+  order    Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tournament Tournament           @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  purchases  TournamentPurchase[]
+
+  @@index([tournamentId, kind])
+}
+
+model TournamentEntry {
+  id           String @id @default(cuid())
+  tournamentId String
+  playerId     String
+
+  /// Numero sequencial da inscricao no torneio (1, 2, 3...).
+  entryNumber Int
+  status      EntryStatus @default(REGISTERED)
+
+  /// Stack atual conhecido pela organizacao (atualizado no chipcount).
+  currentChips Int @default(0)
+
+  registeredAt     DateTime @default(now())
+  registeredByUserId String?
+
+  eliminatedAt  DateTime?
+  finalPosition Int?
+  prizeAmount   Decimal   @default(0) @db.Decimal(14, 2)
+  points        Decimal   @default(0) @db.Decimal(10, 2)
+
+  /// Quantas vezes o jogador reentrou (reentry cria nova entry; rebuy nao).
+  rebuyCount  Int @default(0)
+  addonCount  Int @default(0)
+
+  /// Ticket usado como pagamento da inscricao, quando houver.
+  ticketId String? @unique
+
+  /// Em torneios multi-dia, a inscricao de origem no dia anterior.
+  previousDayEntryId String? @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tournament   Tournament       @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  player       Player           @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  registeredBy User?            @relation("EntryRegisteredBy", fields: [registeredByUserId], references: [id], onDelete: SetNull)
+  ticket       SatelliteTicket? @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+
+  previousDayEntry TournamentEntry? @relation("EntryDayCarryOver", fields: [previousDayEntryId], references: [id], onDelete: SetNull)
+  nextDayEntry     TournamentEntry? @relation("EntryDayCarryOver")
+
+  seat        TournamentSeat?
+  purchases   TournamentPurchase[]
+  chipCounts  ChipCountEntry[]
+  elimination Elimination?         @relation("EliminationEntry")
+  knockouts   Elimination[]        @relation("EliminationKnockedOutBy")
+
+  @@unique([tournamentId, entryNumber])
+  @@index([tournamentId, status])
+  @@index([playerId])
+}
+
+/// Venda de um item do torneio a uma inscricao. Espelha um `FinancialTransaction`.
+model TournamentPurchase {
+  id      String @id @default(cuid())
+  entryId String
+  itemId  String
+
+  quantity   Int     @default(1)
+  unitPrice  Decimal @db.Decimal(14, 2)
+  unitFee    Decimal @default(0) @db.Decimal(14, 2)
+  totalPaid  Decimal @db.Decimal(14, 2)
+  discount   Decimal @default(0) @db.Decimal(14, 2)
+  chipsGranted Int   @default(0)
+
+  paymentMethodId        String
+  financialTransactionId String? @unique
+  /// Nivel do torneio no momento da compra (auditoria de late reg / rebuy).
+  levelIndex             Int?
+
+  createdByUserId String?
+  createdAt       DateTime @default(now())
+  cancelledAt     DateTime?
+
+  entry         TournamentEntry       @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  item          TournamentItem        @relation(fields: [itemId], references: [id])
+  paymentMethod PaymentMethod         @relation(fields: [paymentMethodId], references: [id])
+  transaction   FinancialTransaction? @relation(fields: [financialTransactionId], references: [id], onDelete: SetNull)
+  createdBy     User?                 @relation("PurchaseCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([entryId])
+  @@index([itemId])
+}
+
+model TournamentTable {
+  id           String      @id @default(cuid())
+  tournamentId String
+  number       Int
+  name         String?
+  status       TableStatus @default(OPEN)
+  maxSeats     Int         @default(9)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tournament Tournament       @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  seats      TournamentSeat[]
+
+  @@unique([tournamentId, number])
+  @@index([tournamentId, status])
+}
+
+model TournamentSeat {
+  id      String @id @default(cuid())
+  tableId String
+  number  Int
+
+  entryId    String?   @unique
+  occupiedAt DateTime?
+
+  table TournamentTable  @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  entry TournamentEntry? @relation(fields: [entryId], references: [id], onDelete: SetNull)
+
+  @@unique([tableId, number])
+  @@index([tableId])
+}
+
+model Elimination {
+  id           String @id @default(cuid())
+  tournamentId String
+  entryId      String @unique
+
+  /// Posicao final (1 = campeao).
+  position             Int
+  eliminatedByEntryId  String?
+  levelIndex           Int?
+  chipsAtElimination   Int?
+  prizeAmount          Decimal @default(0) @db.Decimal(14, 2)
+  bountyAmount         Decimal @default(0) @db.Decimal(14, 2)
+
+  createdByUserId String?
+  createdAt       DateTime @default(now())
+
+  tournament       Tournament       @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  entry            TournamentEntry  @relation("EliminationEntry", fields: [entryId], references: [id], onDelete: Cascade)
+  eliminatedByEntry TournamentEntry? @relation("EliminationKnockedOutBy", fields: [eliminatedByEntryId], references: [id], onDelete: SetNull)
+  createdBy        User?            @relation("EliminationCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([tournamentId, position])
+  @@index([tournamentId])
+}
+
+/// Estrutura de premiacao reutilizavel, com faixas por numero de inscritos.
+model PayoutStructure {
+  id          String  @id @default(cuid())
+  clubId      String
+  name        String
+  description String  @default("")
+  isDefault   Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club        Club          @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  tiers       PayoutTier[]
+  tournaments Tournament[]
+
+  @@unique([clubId, name])
+}
+
+/// Faixa de uma estrutura de premiacao: "de X a Y inscritos, paga assim".
+model PayoutTier {
+  id          String @id @default(cuid())
+  structureId String
+
+  minPlayers Int
+  maxPlayers Int
+  /// Lista ordenada `[{ "position": 1, "percent": 30 }, ...]`.
+  /// A soma dos percentuais deve fechar 100.
+  positions  Json
+
+  structure PayoutStructure @relation(fields: [structureId], references: [id], onDelete: Cascade)
+
+  @@unique([structureId, minPlayers, maxPlayers])
+  @@index([structureId])
+}
+
+/// Premiacao efetiva do torneio, recalculada a cada eliminacao.
+model TournamentPayout {
+  id           String @id @default(cuid())
+  tournamentId String
+
+  position Int
+  percent  Decimal @default(0) @db.Decimal(7, 4)
+  amount   Decimal @default(0) @db.Decimal(14, 2)
+  /// Premio de valor fixo (nao entra no rateio percentual).
+  isFixed  Boolean @default(false)
+  /// Descricao de premios nao monetarios (ex.: "Ticket Main Event").
+  description String?
+  /// Quando o premio e uma vaga, o torneio de destino.
+  ticketTournamentId String?
+
+  paidAt DateTime?
+
+  tournament Tournament @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+
+  @@unique([tournamentId, position])
+  @@index([tournamentId])
+}
+
+/// Chipcount de fim de dia. Base do transporte de fichas para o dia seguinte.
+model ChipCountEntry {
+  id           String @id @default(cuid())
+  tournamentId String
+  entryId      String
+
+  /// Dia ao qual a contagem se refere (1 = Dia 1).
+  dayNumber Int
+  chips     Int
+  /// Numero do saco lacrado com as fichas do jogador.
+  bagNumber String?
+  notes     String?
+
+  registeredByUserId String?
+  createdAt          DateTime @default(now())
+
+  tournament   Tournament      @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  entry        TournamentEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  registeredBy User?           @relation("ChipCountRegisteredBy", fields: [registeredByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([entryId, dayNumber])
+  @@index([tournamentId, dayNumber])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  CASH GAME
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum CashGameType {
+  NLHE
+  PLO4
+  PLO5
+  PLO6
+  LHE
+  DEALERS_CHOICE
+  MIXED
+}
+
+enum SessionStatus {
+  OPEN
+  CLOSED
+}
+
+enum PlayerSessionStatus {
+  SEATED
+  AWAY
+  LEFT
+}
+
+enum ChipTransactionKind {
+  BUY_IN
+  REBUY
+  CASH_OUT
+  TABLE_TRANSFER
+  ADJUSTMENT
+}
+
+enum WaitlistStatus {
+  WAITING
+  CALLED
+  SEATED
+  CANCELLED
+  NO_SHOW
+}
+
+enum RakeType {
+  PERCENT
+  TIME
+  NONE
+}
+
+/// Sessao (turno) de cash game do clube: abre com a contagem do fichario e
+/// fecha conferindo fichas em circulacao contra o dinheiro em caixa.
+model CashGameSession {
+  id     String        @id @default(cuid())
+  clubId String
+  name   String
+  status SessionStatus @default(OPEN)
+
+  cashRegisterSessionId String?
+
+  openedByUserId String
+  openedAt       DateTime @default(now())
+  /// Valor total em fichas no fichario na abertura.
+  initialChipFloat Decimal @db.Decimal(14, 2)
+
+  closedByUserId String?
+  closedAt       DateTime?
+  finalChipFloat Decimal?  @db.Decimal(14, 2)
+  /// Fichas que deveriam estar em maos dos jogadores no fechamento.
+  chipsInPlay    Decimal?  @db.Decimal(14, 2)
+  expectedCash   Decimal?  @db.Decimal(14, 2)
+  countedCash    Decimal?  @db.Decimal(14, 2)
+  difference     Decimal?  @db.Decimal(14, 2)
+
+  notes String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club                Club                 @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  cashRegisterSession CashRegisterSession? @relation(fields: [cashRegisterSessionId], references: [id], onDelete: SetNull)
+  openedBy            User                 @relation("CashGameSessionOpenedBy", fields: [openedByUserId], references: [id])
+  closedBy            User?                @relation("CashGameSessionClosedBy", fields: [closedByUserId], references: [id], onDelete: SetNull)
+
+  tables   CashGameTable[]
+  waitlist CashGameWaitlistEntry[]
+
+  @@index([clubId, status])
+}
+
+model CashGameTable {
+  id        String        @id @default(cuid())
+  sessionId String
+  number    Int
+  name      String?
+  status    SessionStatus @default(OPEN)
+
+  gameType   CashGameType @default(NLHE)
+  smallBlind Decimal      @db.Decimal(14, 2)
+  bigBlind   Decimal      @db.Decimal(14, 2)
+  ante       Decimal      @default(0) @db.Decimal(14, 2)
+  straddle   Boolean      @default(false)
+
+  minBuyIn Decimal? @db.Decimal(14, 2)
+  maxBuyIn Decimal? @db.Decimal(14, 2)
+  maxSeats Int      @default(9)
+
+  rakeType    RakeType @default(PERCENT)
+  rakePercent Decimal  @default(0) @db.Decimal(5, 2)
+  rakeCap     Decimal? @db.Decimal(14, 2)
+  /// Cobranca por tempo: valor e intervalo em minutos.
+  timeCharge         Decimal? @db.Decimal(14, 2)
+  timeChargeMinutes  Int?
+
+  jackpotId           String?
+  jackpotContribution Decimal @default(0) @db.Decimal(14, 2)
+
+  openedAt DateTime  @default(now())
+  closedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  session  CashGameSession         @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  jackpot  Jackpot?                @relation(fields: [jackpotId], references: [id], onDelete: SetNull)
+  seats    CashGameSeat[]
+  players  CashGamePlayerSession[]
+  waitlist CashGameWaitlistEntry[]
+
+  @@unique([sessionId, number])
+  @@index([sessionId, status])
+}
+
+model CashGameSeat {
+  id      String @id @default(cuid())
+  tableId String
+  number  Int
+
+  playerSessionId String? @unique
+
+  table         CashGameTable          @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  playerSession CashGamePlayerSession? @relation(fields: [playerSessionId], references: [id], onDelete: SetNull)
+
+  @@unique([tableId, number])
+}
+
+/// Permanencia de um jogador em uma mesa de cash game.
+model CashGamePlayerSession {
+  id       String @id @default(cuid())
+  tableId  String
+  playerId String
+
+  seatNumber Int?
+  status     PlayerSessionStatus @default(SEATED)
+
+  joinedAt DateTime  @default(now())
+  leftAt   DateTime?
+
+  totalBuyIn  Decimal @default(0) @db.Decimal(14, 2)
+  totalCashOut Decimal @default(0) @db.Decimal(14, 2)
+  /// totalCashOut - totalBuyIn (resultado do jogador na mesa).
+  netResult   Decimal @default(0) @db.Decimal(14, 2)
+  /// Minutos efetivamente sentado (soma dos `PlayerTimeLog`).
+  minutesPlayed Int   @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  table  CashGameTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  player Player        @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  seat             CashGameSeat?
+  chipTransactions ChipTransaction[]
+  timeLogs         PlayerTimeLog[]
+
+  @@index([tableId, status])
+  @@index([playerId, joinedAt])
+}
+
+model ChipTransaction {
+  id              String              @id @default(cuid())
+  playerSessionId String
+  kind            ChipTransactionKind
+
+  amount Decimal @db.Decimal(14, 2)
+
+  paymentMethodId        String?
+  financialTransactionId String? @unique
+
+  notes String?
+
+  createdByUserId String?
+  createdAt       DateTime @default(now())
+
+  playerSession CashGamePlayerSession @relation(fields: [playerSessionId], references: [id], onDelete: Cascade)
+  paymentMethod PaymentMethod?        @relation(fields: [paymentMethodId], references: [id], onDelete: SetNull)
+  transaction   FinancialTransaction? @relation(fields: [financialTransactionId], references: [id], onDelete: SetNull)
+  createdBy     User?                 @relation("ChipTransactionCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([playerSessionId, createdAt])
+}
+
+/// Intervalo continuo em que o jogador esteve sentado. Ausencias fecham um
+/// intervalo e o retorno abre outro — a soma alimenta relatorios de hora jogada.
+model PlayerTimeLog {
+  id              String @id @default(cuid())
+  playerSessionId String
+
+  startedAt DateTime  @default(now())
+  endedAt   DateTime?
+  minutes   Int       @default(0)
+
+  playerSession CashGamePlayerSession @relation(fields: [playerSessionId], references: [id], onDelete: Cascade)
+
+  @@index([playerSessionId])
+}
+
+model CashGameWaitlistEntry {
+  id        String  @id @default(cuid())
+  sessionId String
+  tableId   String?
+  playerId  String
+
+  /// Modalidade desejada quando a espera nao e por uma mesa especifica.
+  gameType   CashGameType?
+  stakeLabel String?
+
+  status   WaitlistStatus @default(WAITING)
+  position Int
+  notes    String?
+
+  requestedAt DateTime  @default(now())
+  calledAt    DateTime?
+  seatedAt    DateTime?
+
+  session CashGameSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  table   CashGameTable?  @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  player  Player          @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status, position])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  BAR / RESTAURANTE
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum StockMovementKind {
+  IN
+  OUT
+  ADJUSTMENT
+  LOSS
+  RETURN
+}
+
+enum OrderStatus {
+  OPEN
+  CLOSED
+  CANCELLED
+}
+
+model BarCategory {
+  id       String  @id @default(cuid())
+  clubId   String
+  name     String
+  order    Int     @default(0)
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club     Club         @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  products BarProduct[]
+
+  @@unique([clubId, name])
+}
+
+model BarProduct {
+  id         String  @id @default(cuid())
+  clubId     String
+  categoryId String?
+
+  sku         String?
+  name        String
+  description String?
+  imageUrl    String?
+
+  price Decimal @db.Decimal(14, 2)
+  /// Custo de aquisicao, base do relatorio de margem.
+  cost  Decimal @default(0) @db.Decimal(14, 2)
+  unit  String  @default("un")
+
+  trackStock    Boolean @default(true)
+  stockQuantity Decimal @default(0) @db.Decimal(14, 3)
+  minStock      Decimal @default(0) @db.Decimal(14, 3)
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  club      Club            @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  category  BarCategory?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  movements StockMovement[]
+  orderItems OrderItem[]
+
+  @@unique([clubId, sku])
+  @@index([clubId, isActive])
+  @@index([categoryId])
+}
+
+model StockMovement {
+  id        String            @id @default(cuid())
+  productId String
+  kind      StockMovementKind
+
+  /// Sempre positiva; o sinal e dado por `kind`.
+  quantity Decimal @db.Decimal(14, 3)
+  unitCost Decimal @default(0) @db.Decimal(14, 2)
+  /// Estoque resultante apos o movimento.
+  balanceAfter Decimal @db.Decimal(14, 3)
+
+  reason        String?
+  referenceType String?
+  referenceId   String?
+
+  createdByUserId String?
+  createdAt       DateTime @default(now())
+
+  product   BarProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdBy User?      @relation("StockMovementCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
+  @@index([referenceType, referenceId])
+}
+
+/// Comanda. Quando vinculada a um jogador, o consumo entra no extrato dele.
+model Order {
+  id     String @id @default(cuid())
+  clubId String
+
+  number   Int
+  playerId String?
+  /// Referencia livre da mesa/lugar quando a comanda e avulsa.
+  tableRef String?
+
+  status OrderStatus @default(OPEN)
+
+  subtotal Decimal @default(0) @db.Decimal(14, 2)
+  discount Decimal @default(0) @db.Decimal(14, 2)
+  total    Decimal @default(0) @db.Decimal(14, 2)
+  paidAmount Decimal @default(0) @db.Decimal(14, 2)
+
+  cashRegisterSessionId String?
+
+  openedByUserId String
+  openedAt       DateTime @default(now())
+  closedByUserId String?
+  closedAt       DateTime?
+
+  notes String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club                Club                 @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  player              Player?              @relation(fields: [playerId], references: [id], onDelete: SetNull)
+  cashRegisterSession CashRegisterSession? @relation(fields: [cashRegisterSessionId], references: [id], onDelete: SetNull)
+  openedBy            User                 @relation("OrderOpenedBy", fields: [openedByUserId], references: [id])
+  closedBy            User?                @relation("OrderClosedBy", fields: [closedByUserId], references: [id], onDelete: SetNull)
+
+  items    OrderItem[]
+  payments OrderPayment[]
+
+  @@unique([clubId, number])
+  @@index([clubId, status])
+  @@index([playerId, openedAt])
+}
+
+model OrderItem {
+  id        String @id @default(cuid())
+  orderId   String
+  productId String
+
+  quantity  Decimal @db.Decimal(14, 3)
+  unitPrice Decimal @db.Decimal(14, 2)
+  total     Decimal @db.Decimal(14, 2)
+  /// Custo unitario no momento da venda (congela a margem).
+  unitCost  Decimal @default(0) @db.Decimal(14, 2)
+
+  notes String?
+
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  cancelledAt     DateTime?
+  cancelReason    String?
+
+  order     Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   BarProduct @relation(fields: [productId], references: [id])
+  createdBy User?      @relation("OrderItemCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+/// Pagamento de uma comanda. Uma comanda aceita varios pagamentos
+/// (conta dividida entre formas diferentes).
+model OrderPayment {
+  id      String @id @default(cuid())
+  orderId String
+
+  paymentMethodId        String
+  amount                 Decimal @db.Decimal(14, 2)
+  financialTransactionId String? @unique
+
+  createdAt DateTime @default(now())
+
+  order         Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  paymentMethod PaymentMethod         @relation(fields: [paymentMethodId], references: [id])
+  transaction   FinancialTransaction? @relation(fields: [financialTransactionId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  RANKING
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum RankingRuleKind {
+  FIXED_TABLE
+  DEFAULT_FORMULA
+  CUSTOM_FORMULA
+}
+
+enum SeasonStatus {
+  DRAFT
+  ACTIVE
+  FINISHED
+}
+
+model RankingRule {
+  id          String          @id @default(cuid())
+  clubId      String
+  name        String
+  kind        RankingRuleKind @default(DEFAULT_FORMULA)
+  description String          @default("")
+
+  /// Tabela fixa `[{ "position": 1, "points": 100 }, ...]` (kind = FIXED_TABLE).
+  fixedTable Json?
+  /// Expressao avaliada em sandbox (kind = CUSTOM_FORMULA).
+  /// Variaveis: entries, position, buyIn, prizePool, rebuys.
+  formula    String?
+
+  /// Pontos concedidos so por participar.
+  participationPoints Decimal @default(0) @db.Decimal(10, 2)
+  /// Pontua apenas quem chegou ao ITM.
+  itmOnly             Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club    Club            @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  seasons RankingSeason[]
+
+  @@unique([clubId, name])
+}
+
+model RankingSeason {
+  id     String       @id @default(cuid())
+  clubId String
+  name   String
+  status SeasonStatus @default(DRAFT)
+
+  rankingRuleId String
+
+  startsAt DateTime
+  endsAt   DateTime
+
+  description      String @default("")
+  prizeDescription String @default("")
+  isPublic         Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club        Club                      @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  rule        RankingRule               @relation(fields: [rankingRuleId], references: [id])
+  tournaments RankingSeasonTournament[]
+  entries     RankingEntry[]
+
+  @@unique([clubId, name])
+  @@index([clubId, status])
+}
+
+model RankingSeasonTournament {
+  seasonId     String
+  tournamentId String
+  /// Multiplicador de pontos deste torneio dentro da temporada.
+  multiplier   Decimal @default(1) @db.Decimal(6, 2)
+
+  season     RankingSeason @relation(fields: [seasonId], references: [id], onDelete: Cascade)
+  tournament Tournament    @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+
+  @@id([seasonId, tournamentId])
+  @@index([tournamentId])
+}
+
+model RankingEntry {
+  id       String @id @default(cuid())
+  seasonId String
+  playerId String
+
+  points            Decimal @default(0) @db.Decimal(12, 2)
+  tournamentsPlayed Int     @default(0)
+  itmCount          Int     @default(0)
+  bestFinish        Int?
+  /// Colocacao no ranking, recalculada ao encerrar cada torneio.
+  position          Int?
+  /// Ajuste manual acumulado (auditado).
+  manualAdjustment  Decimal @default(0) @db.Decimal(12, 2)
+
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  season RankingSeason @relation(fields: [seasonId], references: [id], onDelete: Cascade)
+  player Player        @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([seasonId, playerId])
+  @@index([seasonId, points])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  TICKETS DE SATELITE
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum TicketStatus {
+  AVAILABLE
+  USED
+  EXPIRED
+  CANCELLED
+}
+
+model SatelliteTicket {
+  id     String @id @default(cuid())
+  clubId String
+
+  /// Codigo legivel entregue ao jogador (unico no clube).
+  code     String
+  playerId String
+
+  originTournamentId String?
+  targetTournamentId String?
+  usedInTournamentId String?
+
+  /// Valor de face, usado quando o ticket paga um torneio de valor diferente.
+  value  Decimal      @db.Decimal(14, 2)
+  status TicketStatus @default(AVAILABLE)
+
+  issuedByUserId String?
+  issuedAt       DateTime  @default(now())
+  expiresAt      DateTime?
+  usedAt         DateTime?
+  cancelledAt    DateTime?
+  cancelReason   String?
+
+  notes String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club             Club        @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  player           Player      @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  originTournament Tournament? @relation("TicketOriginTournament", fields: [originTournamentId], references: [id], onDelete: SetNull)
+  targetTournament Tournament? @relation("TicketTargetTournament", fields: [targetTournamentId], references: [id], onDelete: SetNull)
+  usedInTournament Tournament? @relation("TicketUsedInTournament", fields: [usedInTournamentId], references: [id], onDelete: SetNull)
+  issuedBy         User?       @relation("TicketIssuedBy", fields: [issuedByUserId], references: [id], onDelete: SetNull)
+
+  entry     TournamentEntry?
+  transfers TicketTransferLog[]
+
+  @@unique([clubId, code])
+  @@index([playerId, status])
+  @@index([clubId, status])
+}
+
+model TicketTransferLog {
+  id       String @id @default(cuid())
+  ticketId String
+
+  fromPlayerId String
+  toPlayerId   String
+  byUserId     String?
+  reason       String?
+
+  createdAt DateTime @default(now())
+
+  ticket     SatelliteTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  fromPlayer Player          @relation("TicketTransferFrom", fields: [fromPlayerId], references: [id], onDelete: Cascade)
+  toPlayer   Player          @relation("TicketTransferTo", fields: [toPlayerId], references: [id], onDelete: Cascade)
+  by         User?           @relation("TicketTransferBy", fields: [byUserId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  JACKPOT
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum JackpotScope {
+  TOURNAMENT
+  CASH_GAME
+  BOTH
+}
+
+model Jackpot {
+  id     String       @id @default(cuid())
+  clubId String
+  name   String
+  scope  JackpotScope @default(BOTH)
+
+  /// Valor acumulado atual.
+  currentAmount Decimal @default(0) @db.Decimal(14, 2)
+  /// Valor com que o jackpot reinicia apos ser pago.
+  seedAmount    Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Contribuicao por inscricao de torneio.
+  contributionPerEntry Decimal @default(0) @db.Decimal(14, 2)
+  /// Contribuicao por rodada/mao em cash game.
+  contributionPerHand  Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Regras de premiacao (mao minima, divisao entre vencedor/mesa, etc.).
+  rules Json @default("{}")
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club          Club                  @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  contributions JackpotContribution[]
+  payouts       JackpotPayout[]
+  tournaments   Tournament[]
+  cashGameTables CashGameTable[]
+
+  @@unique([clubId, name])
+}
+
+model JackpotContribution {
+  id        String  @id @default(cuid())
+  jackpotId String
+  amount    Decimal @db.Decimal(14, 2)
+
+  sourceType String?
+  sourceId   String?
+
+  createdAt DateTime @default(now())
+
+  jackpot Jackpot @relation(fields: [jackpotId], references: [id], onDelete: Cascade)
+
+  @@index([jackpotId, createdAt])
+  @@index([sourceType, sourceId])
+}
+
+model JackpotPayout {
+  id        String  @id @default(cuid())
+  jackpotId String
+  playerId  String
+  amount    Decimal @db.Decimal(14, 2)
+
+  /// Descricao da mao premiada (ex.: "Quadra de damas vs full house").
+  handDescription String?
+  tableRef        String?
+
+  approvedByUserId       String?
+  financialTransactionId String? @unique
+
+  paidAt DateTime  @default(now())
+  notes  String?
+
+  createdAt DateTime @default(now())
+
+  jackpot     Jackpot               @relation(fields: [jackpotId], references: [id], onDelete: Cascade)
+  player      Player                @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  approvedBy  User?                 @relation("JackpotPayoutApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  transaction FinancialTransaction? @relation(fields: [financialTransactionId], references: [id], onDelete: SetNull)
+
+  @@index([jackpotId, paidAt])
+  @@index([playerId])
+}

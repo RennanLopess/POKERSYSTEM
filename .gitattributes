@@ -1,0 +1,12 @@
+# Mantem o repositorio em LF, independente do sistema operacional de quem clona.
+# Sem isso, o mesmo arquivo aparece como modificado no Windows e no Linux.
+* text=auto eol=lf
+
+# Scripts que rodam dentro de containers Linux nunca podem receber CRLF.
+*.sh text eol=lf
+
+# Arquivos binarios ficam de fora da normalizacao.
+*.png binary
+*.jpg binary
+*.svg text eol=lf
+pnpm-lock.yaml -diff linguist-generated=true
