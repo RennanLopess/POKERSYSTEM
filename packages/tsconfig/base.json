@@ -19,8 +19,12 @@
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
-    "isolatedModules": true,
-    "incremental": true
+    "isolatedModules": true
+    // `incremental` fica DESLIGADO de proposito. O arquivo .tsbuildinfo e
+    // gravado fora do outDir; como o `nest build` apaga o dist/ antes de
+    // compilar, o tsc passava a acreditar que ja tinha emitido tudo e gerava um
+    // dist incompleto — saindo com codigo 0. O cache do Turborepo cobre a mesma
+    // necessidade sem esse risco.
   },
   "exclude": ["node_modules", "dist", "build", "coverage"]
 }
