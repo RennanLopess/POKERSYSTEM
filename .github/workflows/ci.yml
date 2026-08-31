@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Valores de teste. Nao sao segredos reais — servem apenas para o build e os
+  # testes unitarios, que nao acessam banco.
+  DATABASE_URL: postgresql://stackhouse:stackhouse@localhost:5432/stackhouse_test?schema=public
+  REDIS_URL: redis://localhost:6379
+  JWT_ACCESS_SECRET: ci-access-secret-com-mais-de-32-caracteres
+  JWT_REFRESH_SECRET: ci-refresh-secret-com-mais-de-32-caracteres
+  JWT_CHALLENGE_SECRET: ci-challenge-secret-com-mais-de-32-caract
+  FIELD_ENCRYPTION_KEY: dGVzdGUtZGUtY2hhdmUtcGFyYS1jaS0zMi1ieXRlcw==
+  BLIND_INDEX_KEY: b3V0cmEtY2hhdmUtZGUtdGVzdGUtcGFyYS1jaS0zMmI=
+
+jobs:
+  verificar:
+    name: Lint, tipos, testes e build
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: stackhouse
+          POSTGRES_PASSWORD: stackhouse
+          POSTGRES_DB: stackhouse_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Criar .env a partir do ambiente do CI
+        run: |
+          {
+            echo "DATABASE_URL=$DATABASE_URL"
+            echo "REDIS_URL=$REDIS_URL"
+            echo "JWT_ACCESS_SECRET=$JWT_ACCESS_SECRET"
+            echo "JWT_REFRESH_SECRET=$JWT_REFRESH_SECRET"
+            echo "JWT_CHALLENGE_SECRET=$JWT_CHALLENGE_SECRET"
+            echo "FIELD_ENCRYPTION_KEY=$FIELD_ENCRYPTION_KEY"
+            echo "BLIND_INDEX_KEY=$BLIND_INDEX_KEY"
+          } > .env
+
+      - name: Validar o schema do Prisma
+        run: pnpm --filter @stackhouse/api run db:validate
+
+      - name: Verificar tipos
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Formatacao
+        run: pnpm format:check
+
+      - name: Testes
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Conferir que as migrations refletem o schema
+        run: |
+          pnpm --filter @stackhouse/api run db:deploy
+          pnpm --filter @stackhouse/api exec prisma migrate diff \
+            --from-schema-datasource prisma/schema.prisma \
+            --to-schema-datamodel prisma/schema.prisma \
+            --exit-code

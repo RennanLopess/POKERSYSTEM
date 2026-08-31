@@ -1,0 +1,128 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  StackHouse — stack completa
+#
+#      docker compose up -d
+#
+#  Sobe Postgres, Redis, a API (aplicando as migrations) e o painel.
+#  Painel:      http://localhost:${WEB_PORT:-5173}
+#  API:         http://localhost:${API_PORT:-3333}/api/v1
+#  Documentacao http://localhost:${API_PORT:-3333}/api/docs
+#
+#  Requer um arquivo `.env` na raiz (copie de `.env.example`).
+# ═══════════════════════════════════════════════════════════════════════════
+
+name: stackhouse
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stackhouse-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stackhouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stackhouse}
+      POSTGRES_DB: ${POSTGRES_DB:-stackhouse}
+      # Ordenacao e comparacao corretas para portugues (acentos, "c" cedilha).
+      POSTGRES_INITDB_ARGS: '--locale-provider=icu --icu-locale=pt-BR --encoding=UTF8'
+    ports:
+      - '${POSTGRES_PORT:-5432}:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-stackhouse} -d ${POSTGRES_DB:-stackhouse}']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [stackhouse]
+
+  redis:
+    image: redis:7-alpine
+    container_name: stackhouse-redis
+    restart: unless-stopped
+    # `appendonly` preserva o estado do relogio de blinds se o container reiniciar
+    # no meio de um torneio.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports:
+      - '${REDIS_PORT:-6379}:6379'
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [stackhouse]
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: stackhouse-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      TZ: ${TZ:-UTC}
+      # Dentro da rede do compose os hosts sao os nomes dos servicos.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stackhouse}:${POSTGRES_PASSWORD:-stackhouse}@postgres:5432/${POSTGRES_DB:-stackhouse}?schema=public
+      REDIS_URL: redis://redis:6379
+      API_PORT: 3333
+      API_GLOBAL_PREFIX: ${API_GLOBAL_PREFIX:-api/v1}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?defina JWT_ACCESS_SECRET no .env}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?defina JWT_REFRESH_SECRET no .env}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-7d}
+      JWT_CHALLENGE_SECRET: ${JWT_CHALLENGE_SECRET:?defina JWT_CHALLENGE_SECRET no .env}
+      JWT_CHALLENGE_TTL: ${JWT_CHALLENGE_TTL:-5m}
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?defina FIELD_ENCRYPTION_KEY no .env}
+      BLIND_INDEX_KEY: ${BLIND_INDEX_KEY:?defina BLIND_INDEX_KEY no .env}
+      TOTP_ISSUER: ${TOTP_ISSUER:-StackHouse}
+      TOTP_WINDOW: ${TOTP_WINDOW:-1}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_LOCK_MINUTES: ${LOGIN_LOCK_MINUTES:-15}
+      THROTTLE_TTL: ${THROTTLE_TTL:-60}
+      THROTTLE_LIMIT: ${THROTTLE_LIMIT:-120}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-mock}
+      PAYMENT_MOCK_AUTO_CONFIRM_MS: ${PAYMENT_MOCK_AUTO_CONFIRM_MS:-5000}
+      PAYMENT_INTENT_TTL_MINUTES: ${PAYMENT_INTENT_TTL_MINUTES:-30}
+      # Defina RUN_SEED_ON_START=true para popular o banco no primeiro boot.
+      RUN_SEED_ON_START: ${RUN_SEED_ON_START:-false}
+      SEED_CLUB_NAME: ${SEED_CLUB_NAME:-StackHouse Poker Club}
+      SEED_ADMIN_NAME: ${SEED_ADMIN_NAME:-Administrador do Clube}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@stackhouse.local}
+      SEED_ADMIN_USERNAME: ${SEED_ADMIN_USERNAME:-admin}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-StackHouse@2026}
+    ports:
+      - '${API_PORT:-3333}:3333'
+    networks: [stackhouse]
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api/v1}
+        VITE_APP_NAME: ${VITE_APP_NAME:-StackHouse}
+    container_name: stackhouse-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - '${WEB_PORT:-5173}:80'
+    networks: [stackhouse]
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  stackhouse:
+    driver: bridge
