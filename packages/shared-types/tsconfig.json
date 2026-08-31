@@ -1,0 +1,15 @@
+{
+  "extends": "@stackhouse/tsconfig/base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "outDir": "dist",
+    // Sem `rootDir`: quem emite e o tsup. Aqui o tsc so confere tipos, e
+    // precisa enxergar tambem o proprio `tsup.config.ts`.
+    "noEmit": true,
+    // O tsup gera os .d.ts chamando o tsc sem tsconfig de saida; `incremental`
+    // (herdado do base) e incompativel com esse modo.
+    "incremental": false
+  },
+  "include": ["src/**/*.ts", "tsup.config.ts"]
+}
