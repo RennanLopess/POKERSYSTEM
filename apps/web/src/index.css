@@ -1,0 +1,152 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Identidade visual do StackHouse.
+ *
+ * Base: verde-feltro profundo (a mesa) com dourado como cor de acao (as fichas).
+ * O tema escuro e o padrao — e o ambiente real de um clube de poquer, que opera
+ * a noite. O tema claro existe para uso administrativo durante o dia.
+ */
+
+@layer base {
+  :root {
+    --background: 40 22% 97%;
+    --foreground: 165 28% 11%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 165 28% 11%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 165 28% 11%;
+
+    --primary: 42 64% 38%;
+    --primary-foreground: 45 60% 97%;
+
+    --secondary: 155 16% 93%;
+    --secondary-foreground: 165 28% 16%;
+
+    --muted: 155 14% 94%;
+    --muted-foreground: 160 8% 42%;
+
+    --accent: 158 22% 92%;
+    --accent-foreground: 165 28% 16%;
+
+    --destructive: 0 68% 46%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 152 48% 34%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 34 84% 44%;
+    --warning-foreground: 0 0% 100%;
+
+    --border: 155 12% 86%;
+    --input: 155 12% 86%;
+    --ring: 42 64% 42%;
+
+    /* Verde do feltro, usado em superficies de destaque (telao, cards de mesa). */
+    --felt: 158 38% 24%;
+    --felt-foreground: 45 40% 96%;
+
+    --radius: 0.625rem;
+  }
+
+  .dark {
+    --background: 165 30% 6%;
+    --foreground: 150 10% 92%;
+
+    --card: 165 26% 9%;
+    --card-foreground: 150 10% 92%;
+
+    --popover: 165 28% 8%;
+    --popover-foreground: 150 10% 92%;
+
+    --primary: 46 68% 47%;
+    --primary-foreground: 165 40% 8%;
+
+    --secondary: 162 20% 14%;
+    --secondary-foreground: 150 10% 92%;
+
+    --muted: 162 16% 14%;
+    --muted-foreground: 155 8% 62%;
+
+    --accent: 162 22% 17%;
+    --accent-foreground: 150 10% 92%;
+
+    --destructive: 0 62% 48%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 152 46% 42%;
+    --success-foreground: 165 40% 8%;
+
+    --warning: 38 88% 54%;
+    --warning-foreground: 165 40% 8%;
+
+    --border: 162 16% 17%;
+    --input: 162 16% 19%;
+    --ring: 46 68% 47%;
+
+    --felt: 158 42% 16%;
+    --felt-foreground: 45 40% 94%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings:
+      'rlig' 1,
+      'calt' 1;
+    font-family:
+      'Inter var', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  /* Numeros monoespacados e alinhados: essencial para colunas de dinheiro,
+     fichas e cronometro, onde o valor muda mas a largura nao deve dancar. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum';
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full border-2 border-solid border-transparent bg-muted-foreground/25 bg-clip-content;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-muted-foreground/40 bg-clip-content;
+  }
+
+  /* Foco visivel e consistente em toda a aplicacao (acessibilidade). */
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+  }
+}
+
+@layer components {
+  /* Textura sutil de feltro para as areas de destaque. */
+  .felt-surface {
+    background-color: hsl(var(--felt));
+    background-image:
+      radial-gradient(circle at 20% 20%, hsl(var(--primary) / 0.06), transparent 45%),
+      radial-gradient(circle at 80% 0%, hsl(var(--primary) / 0.04), transparent 40%);
+  }
+}
