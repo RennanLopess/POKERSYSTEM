@@ -1,0 +1,41 @@
+# dependencias
+node_modules/
+.pnpm-store/
+
+# build
+dist/
+build/
+out/
+.turbo/
+*.tsbuildinfo
+
+# ambiente
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# prisma
+apps/api/prisma/*.db
+apps/api/prisma/*.db-journal
+
+# testes
+coverage/
+playwright-report/
+test-results/
+.playwright/
+
+# editores / SO
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# uploads locais
+apps/api/uploads/
